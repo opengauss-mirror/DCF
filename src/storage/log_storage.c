@@ -86,30 +86,71 @@ static inline segment_t *create_open_segment(log_storage_t *storage)
     return segment;
 }
 
-segment_t *get_open_segment(log_storage_t *storage)
+static status_t roll_open_segment_locked(log_storage_t *storage)
 {
-    cm_latch_x(&storage->latch, 0, NULL);
     if (storage->open_segment == NULL) {
-        storage->open_segment = create_open_segment(storage);
-    } else if (storage->open_segment->size >= storage->segment_size) {
-        if (bucket_list_add(&storage->segments, storage->open_segment) != CM_SUCCESS) {
-            cm_unlatch(&storage->latch, NULL);
-            LOG_DEBUG_ERR("[STG]get_open_segment add segment failed");
-            return NULL;
-        }
-        if (switch_segment_to(storage->open_segment, CM_FALSE) != CM_SUCCESS) {
-            bucket_list_del_last(&storage->segments);
-            cm_unlatch(&storage->latch, NULL);
-            LOG_DEBUG_ERR("[STG]get_open_segment switch segment failed");
-            return NULL;
-        }
-        storage->open_segment = create_open_segment(storage);
+        return CM_SUCCESS;
     }
 
+    if (bucket_list_add(&storage->segments, storage->open_segment) != CM_SUCCESS) {
+        LOG_DEBUG_ERR("[STG]roll_open_segment add segment failed");
+        return CM_ERROR;
+    }
+    if (switch_segment_to(storage->open_segment, CM_FALSE) != CM_SUCCESS) {
+        bucket_list_del_last(&storage->segments);
+        LOG_DEBUG_ERR("[STG]roll_open_segment switch segment failed");
+        return CM_ERROR;
+    }
+    storage->open_segment = create_open_segment(storage);
+    if (storage->open_segment == NULL) {
+        LOG_DEBUG_ERR("[STG]roll_open_segment create open segment failed");
+        return CM_ERROR;
+    }
+    return CM_SUCCESS;
+}
+
+static status_t ensure_open_segment_space_locked(log_storage_t *storage, uint64 need_bytes)
+{
+    if (need_bytes > storage->segment_size) {
+        LOG_DEBUG_ERR("[STG]Log entry size %llu exceeds segment limit %llu", need_bytes, storage->segment_size);
+        return CM_ERROR;
+    }
+
+    if (storage->open_segment == NULL) {
+        storage->open_segment = create_open_segment(storage);
+        return storage->open_segment == NULL ? CM_ERROR : CM_SUCCESS;
+    }
+
+    if (storage->open_segment->size >= storage->segment_size ||
+        storage->open_segment->size + need_bytes > storage->segment_size) {
+        CM_RETURN_IFERR(roll_open_segment_locked(storage));
+        if (storage->open_segment == NULL ||
+            storage->open_segment->size + need_bytes > storage->segment_size) {
+            LOG_DEBUG_ERR("[STG]Open segment still has no enough space after roll, need %llu", need_bytes);
+            return CM_ERROR;
+        }
+    }
+    return CM_SUCCESS;
+}
+
+status_t storage_ensure_open_segment_space(log_storage_t *storage, uint64 need_bytes)
+{
+    cm_latch_x(&storage->latch, 0, NULL);
+    status_t status = ensure_open_segment_space_locked(storage, need_bytes);
+    cm_unlatch(&storage->latch, NULL);
+    return status;
+}
+
+segment_t *get_open_segment(log_storage_t *storage)
+{
+    if (storage_ensure_open_segment_space(storage, 0) != CM_SUCCESS) {
+        return NULL;
+    }
+
+    cm_latch_x(&storage->latch, 0, NULL);
     if (storage->open_segment != NULL) {
         segment_inc_def(storage->open_segment);
     }
-
     cm_unlatch(&storage->latch, NULL);
     return storage->open_segment;
 }
@@ -481,6 +522,12 @@ log_entry_t* storage_get_entry(log_storage_t *storage, uint64 index)
 
 status_t storage_write_entry_impl(log_storage_t *storage, log_entry_t *entry)
 {
+    uint64 need_bytes = ENTRY_LENGTH(entry);
+
+    if (storage_ensure_open_segment_space(storage, need_bytes) != CM_SUCCESS) {
+        return CM_ERROR;
+    }
+
     segment_t *segment = get_open_segment(storage);
     if (segment == NULL) {
         return CM_ERROR;
