@@ -557,16 +557,50 @@ static inline status_t stream_try_batcher_flush(stream_t *stream, batcher_t *bat
     return CM_SUCCESS;
 }
 
+static inline status_t stream_batcher_reopen(stream_t *stream, batcher_t *batcher, uint64 need_bytes)
+{
+    log_storage_t *storage = &stream->log_storage;
+
+    if (batcher->segment != NULL) {
+        segment_dec_def(batcher->segment);
+        batcher->segment = NULL;
+    }
+    cm_unlatch(&storage->trunc_latch, NULL);
+    CM_RETURN_IFERR(storage_ensure_open_segment_space(storage, need_bytes));
+    /* batcher_begin re-acquires trunc_latch */
+    return batcher_begin(storage, batcher);
+}
+
 static inline status_t stream_batcher_append(stream_t *stream, batcher_t *batcher, log_entry_t *entry)
 {
-    if (ENTRY_LENGTH(entry) + batcher->size > batcher->capacity) {
+    log_storage_t *storage = &stream->log_storage;
+    uint64 need_bytes = ENTRY_LENGTH(entry);
+
+    if (need_bytes + batcher->size > batcher->capacity) {
         CM_RETURN_IFERR(stream_batcher_flush(stream, batcher));
     }
 
     if (batcher->segment == NULL) {
-        CM_RETURN_IFERR(batcher_begin(&stream->log_storage, batcher));
+        CM_RETURN_IFERR(storage_ensure_open_segment_space(storage, need_bytes));
+        CM_RETURN_IFERR(batcher_begin(storage, batcher));
     }
-    return batcher_append(&stream->log_storage, &stream->batcher, entry);
+
+    if (batcher->offset + batcher->size + need_bytes > storage->segment_size) {
+        if (batcher->size > 0) {
+            CM_RETURN_IFERR(stream_batcher_flush(stream, batcher));
+            CM_RETURN_IFERR(storage_ensure_open_segment_space(storage, need_bytes));
+            CM_RETURN_IFERR(batcher_begin(storage, batcher));
+        } else {
+            CM_RETURN_IFERR(stream_batcher_reopen(stream, batcher, need_bytes));
+        }
+    }
+
+    if (batcher->offset + batcher->size + need_bytes > storage->segment_size) {
+        LOG_DEBUG_ERR("[STG]Open segment remaining space is not enough, need %llu", need_bytes);
+        return CM_ERROR;
+    }
+
+    return batcher_append(storage, batcher, entry);
 }
 
 static inline bool32 unsafe_get_disk_flush_info(stream_t *stream, uint64 *start, uint64 *end)

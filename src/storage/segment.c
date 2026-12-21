@@ -119,8 +119,13 @@ static status_t load_index(segment_t *segment)
     }
     int64 scan_size = file_size;
     if (segment->max_size > 0 && (uint64)file_size > segment->max_size) {
-        LOG_DEBUG_ERR("[STG]Segment file size %lld exceeds limit %llu", file_size, segment->max_size);
-        scan_size = (int64)segment->max_size;
+        if (segment->is_open) {
+            LOG_DEBUG_ERR("[STG]Segment file size %lld exceeds limit %llu", file_size, segment->max_size);
+            scan_size = (int64)segment->max_size;
+        } else {
+            LOG_DEBUG_WAR("[STG]Closed segment file size %lld exceeds limit %llu, scan full file", file_size,
+                segment->max_size);
+        }
     }
 
     entry_head_t entry_head;

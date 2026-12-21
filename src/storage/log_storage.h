@@ -62,6 +62,7 @@ log_entry_t* storage_get_entry(log_storage_t *storage, uint64 index);
 uint64 storage_get_term(log_storage_t *storage, uint64 index);
 status_t storage_trunc_prefix(log_storage_t *storage, uint64 first_index_kept);
 status_t storage_trunc_suffix(log_storage_t *storage, uint64 last_index_kept, uint64 last_term);
+status_t storage_ensure_open_segment_space(log_storage_t *storage, uint64 need_bytes);
 segment_t *get_open_segment(log_storage_t *storage);
 
 static inline log_id_t storage_get_last_id(log_storage_t *storage)
